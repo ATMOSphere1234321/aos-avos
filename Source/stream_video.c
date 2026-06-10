@@ -4068,7 +4068,19 @@ static void _stream_player_async( STREAM *s )
 		// leave here if no video
 		return;
 	}
-	
+
+	// ATMOSphere FIND-12: early-out the whole iteration when the decoder is gone but
+	// s->video->valid / s->player are still set (decoder-open failure, codec-error
+	// recovery failure, or a stop<->player-thread teardown race). This also protects
+	// the s->video_dec->flush() deref just below. See the detailed FIND-12 comment at
+	// the put_out() block. Evidence: docs/research/1_2_0_dev_d3_findings/RC_nova.md.
+	if( !s->video_dec ) {
+serprintf("ATMOSphere FIND-12: video_dec is NULL at _stream_player_async entry, stopping stream\n");
+		stream_set_error( s, VE_VIDEO_CODEC_ERROR );
+		_check_end( s );
+		return;
+	}
+
 	if( s->video_flush ) {
 		s->video_flush = 0;
 
@@ -4096,12 +4108,40 @@ static void _stream_player_async( STREAM *s )
 		return;
 	}
 
-	// get a decode frame          
+	// get a decode frame
 	if( !s->decode_frame ) {
 		s->decode_frame = frame_q_get( &s->decode_q );
 		if( s->decode_frame ) {
 DBGQ  serprintf("GET[%2d|%2d] ", s->decode_frame->index, frame_q_count( &s->decode_q ) );
 		}
+	}
+	// ATMOSphere FIND-12 (ATM, 1.2.0-dev): s->video_dec can be NULL here even though
+	// s->video->valid is still set and the player function is still _stream_player_async.
+	// Three reachable producers of the NULL:
+	//   (1) stream_open_video_dec() exhausted prio and returned via ErrorExit with
+	//       s->video_dec left NULL (stream_video.c:815/827) - decoder-open failure.
+	//   (2) _handle_video_codec_error() (stream_video.c:4034) called stream_close_video_dec()
+	//       (which NULLs s->video_dec at :924) and the subsequent retry
+	//       stream_open_video_dec() (:4045) FAILED, returning 1 WITHOUT re-assigning
+	//       s->player (the :4049 assignment only runs on success) - codec-error recovery fail.
+	//   (3) A concurrent stream_close_video_dec() (from stream_stop():2537, the audio
+	//       reconfigure/stop path, or _handle_video_codec_error():4034) NULLs s->video_dec
+	//       at :924 between this iteration's _check_end() (above) and the put_out() below -
+	//       teardown / stop <-> player-thread race (the D3 crash thread was a dedicated
+	//       pthread; the SIGSEGV fired 0.26 s after nativeSetMaxPcmChannels(8) +
+	//       audio_interface_init audiotrack_java success, i.e. an audio-side reconfigure
+	//       window). Evidence: qa-results/d3_nova_crash_20260609T100725Z/logcat_crash.txt;
+	//       docs/research/1_2_0_dev_d3_findings/RC_nova.md + RECORDINGS_MINED_D3.md FIND-12.
+	// Without this guard the indirect call s->video_dec->put_out(...) below dereferences
+	// NULL+0x50 (the put_out vtable slot) -> SIGSEGV fault addr 0x50 in libavos.so. Guard
+	// it: when video_dec is gone, raise the codec error and let _check_end() drive the
+	// orderly stop (it also sets video_end/audio_end and signals the sink) instead of
+	// crashing the whole process.
+	if( !s->video_dec ) {
+serprintf("ATMOSphere FIND-12: video_dec is NULL in _stream_player_async, stopping stream\n");
+		stream_set_error( s, VE_VIDEO_CODEC_ERROR );
+		_check_end( s );
+		return;
 	}
 	if( s->decode_frame && frame_q_count( &s->codec_q ) < codec_max ) {
 t_show = m_time - t_showtime;
@@ -4118,9 +4158,14 @@ DBGQ  serprintf("put_out: %08X -> %08X \n", in_frame, s->decode_frame );
 		if (_check_end( s ))
 			return;
 	}
-	
+
 	{
 		VIDEO_FRAME *out_frame = NULL;
+		// ATMOSphere FIND-12: re-check; _check_end() above (via codec-error recovery) or a
+		// concurrent stop may have NULLed s->video_dec since the put_out() call.
+		if( !s->video_dec ) {
+			return;
+		}
 		s->video_dec->get_out( s->video_dec, &out_frame );
 		if( out_frame ) {
 			// is there a post mangler, then call it!
